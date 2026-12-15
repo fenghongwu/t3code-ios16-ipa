@@ -52,7 +52,7 @@ patchFile("apps/mobile/package.json", [
           "@clerk/expo-native-components"
         ]
       }`,
-    alreadyApplied: '"@clerk/expo-native-components"',
+    alreadyApplied: `"react-native-pdf-jsi",\n          "@clerk/expo"`,
   },
 ]);
 
