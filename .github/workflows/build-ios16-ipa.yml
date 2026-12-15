@@ -1,0 +1,247 @@
+name: Build iOS 16.6 Unsigned IPA
+
+on:
+  schedule:
+    # 03:00 CST (Beijing Time, UTC+8) daily
+    - cron: "0 19 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: Upstream branch or tag (leave empty for latest *nightly* tag)
+        required: false
+        default: ""
+        type: string
+      force:
+        description: Force build even if no mobile-related changes since last release
+        required: false
+        default: false
+        type: boolean
+      variant:
+        description: App variant
+        required: false
+        default: production
+        type: choice
+        options:
+          - production
+          - preview
+      bundle_id:
+        description: iOS Bundle Identifier
+        required: false
+        default: com.t3tools.t3code
+        type: string
+
+concurrency:
+  group: build-ios16-ipa
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    name: Check Upstream Nightly Tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      upstream_ref: ${{ steps.resolve.outputs.upstream_ref }}
+      upstream_sha: ${{ steps.resolve.outputs.upstream_sha }}
+      short_sha: ${{ steps.resolve.outputs.short_sha }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+    steps:
+      - id: resolve
+        name: Resolve latest upstream nightly tag and diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.upstream_ref }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          UPSTREAM_URL="https://github.com/pingdotgg/t3code.git"
+
+          if [ -n "$INPUT_REF" ]; then
+            UPSTREAM_REF="$INPUT_REF"
+            UPSTREAM_SHA="$(git ls-remote "$UPSTREAM_URL" "refs/tags/$UPSTREAM_REF^{}" "refs/tags/$UPSTREAM_REF" "refs/heads/$UPSTREAM_REF" | awk 'NR==1 {print $1}')"
+          else
+            LATEST_LINE="$(git ls-remote --tags --sort=-v:refname "$UPSTREAM_URL" '*nightly*' | grep -v '\^{}' | head -n 1)"
+            UPSTREAM_SHA="$(echo "$LATEST_LINE" | awk '{print $1}')"
+            UPSTREAM_REF="$(echo "$LATEST_LINE" | awk '{print $2}' | sed 's|^refs/tags/||')"
+          fi
+
+          if [ -z "$UPSTREAM_REF" ] || [ -z "$UPSTREAM_SHA" ]; then
+            echo "::error::Failed to resolve upstream ref/sha"
+            exit 1
+          fi
+
+          SHORT_SHA="${UPSTREAM_SHA:0:8}"
+          SAFE_REF="$(echo "$UPSTREAM_REF" | tr '/ ' '--')"
+          RELEASE_TAG="ios16-${SAFE_REF}"
+
+          echo "upstream_ref=$UPSTREAM_REF" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+          echo "Resolved upstream: $UPSTREAM_REF ($UPSTREAM_SHA)"
+
+          if [ "$FORCE" = "true" ]; then
+            echo "Force build requested."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists. Skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          LAST_BODY="$(gh release list -R "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName // empty' | xargs -I{} gh release view "{}" -R "$GITHUB_REPOSITORY" --json body --jq '.body // empty' 2>/dev/null || true)"
+          LAST_SHA="$(echo "$LAST_BODY" | sed -n 's/.*Upstream-SHA: \([0-9a-f]\{40\}\).*/\1/p' | head -n 1)"
+
+          if [ -z "$LAST_SHA" ]; then
+            echo "No previous release Upstream-SHA found. Building initial release."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Comparing mobile paths between $LAST_SHA and $UPSTREAM_SHA..."
+          mkdir -p /tmp/upstream-check
+          cd /tmp/upstream-check
+          git init -q
+          git remote add origin "$UPSTREAM_URL"
+          git fetch -q --filter=blob:none --depth=1 origin "$LAST_SHA" "$UPSTREAM_SHA"
+
+          if git diff --quiet "$LAST_SHA" "$UPSTREAM_SHA" -- \
+            apps/mobile \
+            packages/contracts \
+            packages/shared \
+            packages/client-runtime \
+            native/libghostty-vt \
+            patches \
+            package.json \
+            pnpm-lock.yaml; then
+            echo "No mobile-related changes since $LAST_SHA. Skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Mobile-related changes detected. Triggering build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build Unsigned iOS IPA
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    env:
+      APP_VARIANT: ${{ inputs.variant || 'production' }}
+      EXPO_NO_GIT_STATUS: "1"
+      EXPO_NO_TYPESCRIPT_SETUP: "1"
+      T3CODE_IOS_PERSONAL_TEAM: "1"
+      T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID: ${{ inputs.bundle_id || 'com.t3tools.t3code' }}
+      NODE_OPTIONS: --max-old-space-size=8192
+    steps:
+      - name: Checkout builder scripts
+        uses: actions/checkout@v4
+        with:
+          path: builder
+
+      - name: Checkout upstream pingdotgg/t3code
+        uses: actions/checkout@v4
+        with:
+          repository: pingdotgg/t3code
+          ref: ${{ needs.check.outputs.upstream_sha }}
+          path: upstream
+
+      - name: Select latest Xcode
+        run: |
+          ls -d /Applications/Xcode*.app
+          LATEST_XCODE="$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)"
+          echo "Using $LATEST_XCODE"
+          sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: upstream/package.json
+
+      - name: Enable corepack and pnpm
+        run: |
+          npm install --global corepack@latest
+          corepack enable
+          pnpm --version
+
+      - name: Apply iOS 16.6 compatibility patches
+        run: node builder/scripts/patch-ios16.mjs upstream
+
+      - name: Install mobile dependencies
+        working-directory: upstream
+        run: pnpm install --frozen-lockfile --filter=@t3tools/mobile...
+
+      - name: Expo prebuild (iOS)
+        working-directory: upstream/apps/mobile
+        run: npx expo prebuild --clean --platform ios
+
+      - name: Build Unsigned Release .app
+        working-directory: upstream/apps/mobile
+        run: |
+          WORKSPACE="$(ls -d ios/*.xcworkspace | head -n 1)"
+          if [ -z "$WORKSPACE" ]; then
+            echo "::error::No .xcworkspace found in apps/mobile/ios"
+            exit 1
+          fi
+          PROJECT_NAME="$(basename "$(ls -d ios/*.xcodeproj | head -n 1)" .xcodeproj)"
+          SCHEME="$(xcodebuild -project "ios/${PROJECT_NAME}.xcodeproj" -list -json | jq -r '.project.schemes[0]')"
+          echo "Workspace: $WORKSPACE"
+          echo "Scheme: $SCHEME"
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package IPA for TrollStore
+        run: |
+          APP_PATH="$(find "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' | head -n 1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "::error::No .app bundle produced"
+            exit 1
+          fi
+          echo "Found app: $APP_PATH"
+          plutil -p "$APP_PATH/Info.plist" | grep -E 'MinimumOSVersion|CFBundleIdentifier|CFBundleShortVersionString' || true
+          rm -rf "$RUNNER_TEMP/ipa-stage"
+          mkdir -p "$RUNNER_TEMP/ipa-stage/Payload"
+          cp -R "$APP_PATH" "$RUNNER_TEMP/ipa-stage/Payload/"
+          (cd "$RUNNER_TEMP/ipa-stage" && zip -qry "$RUNNER_TEMP/T3Code-iOS16.6-unsigned.ipa" Payload)
+          ls -lh "$RUNNER_TEMP/T3Code-iOS16.6-unsigned.ipa"
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: T3Code-iOS16.6-unsigned-ipa
+          path: ${{ runner.temp }}/T3Code-iOS16.6-unsigned.ipa
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.check.outputs.release_tag }}"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$RUNNER_TEMP/T3Code-iOS16.6-unsigned.ipa" --clobber -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" \
+              "$RUNNER_TEMP/T3Code-iOS16.6-unsigned.ipa" \
+              -R "$GITHUB_REPOSITORY" \
+              --title "T3 Code iOS 16.6 Unsigned (${{ needs.check.outputs.upstream_ref }})" \
+              --notes "$(printf 'Unofficial unsigned iOS 16.6+ IPA for TrollStore.\n\n- Upstream-Ref: %s\n- Upstream-SHA: %s\n- Variant: %s\n- Bundle-ID: %s\n' '${{ needs.check.outputs.upstream_ref }}' '${{ needs.check.outputs.upstream_sha }}' '${{ env.APP_VARIANT }}' '${{ env.T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID }}')"
+          fi
