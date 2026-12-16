@@ -9,7 +9,7 @@
 
 原版 `pingdotgg/t3code` iOS 客户端默认要求 **iOS 18.0+**。本项目通过 GitHub Actions 自动化流水线，帮助老版本系统设备（如 **iPhone 13 / iOS 16.6.1** 且安装有 **TrollStore** 的设备）持续获取最新版的无签名 `.ipa`：
 
-1. **每日自动检测上游更新**：每天 **北京时间凌晨 03:00（UTC 19:00）** 自动获取 `pingdotgg/t3code` 最新的 `nightly` tag（如 `v0.1.17-nightly.*`）。
+1. **每日自动检测上游更新**：每天 **北京时间凌晨 03:41（UTC 19:41）** 自动获取 `pingdotgg/t3code` 最新的 `nightly` tag（如 `v0.1.17-nightly.*`）。
 2. **按需触发编译**：仅当该 `nightly` tag 尚未发布过对应 Release，且自上次成功构建以来移动端相关路径（`apps/mobile/**`、`packages/{contracts,shared,client-runtime}/**`、`native/libghostty-vt/**`、`patches/**`、`package.json`、`pnpm-lock.yaml`）有新改动时，才启动 macOS 编译任务；若无更新则直接跳过。
 3. **动态打补丁并无签名打包**：在 Runner 临时目录中拉取上游源码，运行 [`scripts/patch-ios16.mjs`](./scripts/patch-ios16.mjs) 自动将最低系统版本降级到 `16.6` 并补充兼容性保护，随后通过 `xcodebuild` 编译出未签名的 `.app` 并打包为 `.ipa`。
 4. **自动发布到 Releases**：构建完成后自动发布到本仓库的 **GitHub Releases**，可直接在 GitHub 手机 App 的 **Releases** 页面下载并用 TrollStore 安装。

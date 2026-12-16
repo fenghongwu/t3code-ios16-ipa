@@ -5,7 +5,7 @@ This repository is a standalone, stateless builder that fetches `pingdotgg/t3cod
 ## Architecture
 
 1. **`.github/workflows/build-ios16-ipa.yml`**:
-   - **Schedule**: `0 19 * * *` (03:00 CST / Beijing Time daily).
+   - **Schedule**: `41 19 * * *` (03:41 CST / Beijing Time daily).
    - **Job 1 (`check`, `ubuntu-latest`)**:
      - Resolves the latest `*nightly*` tag from `https://github.com/pingdotgg/t3code.git` (unless `inputs.upstream_ref` is specified) and fetches its commit SHA.
      - Checks GitHub Releases (latest release body contains `Upstream-SHA: <sha>`) to find the last built upstream SHA, and checks if `ios16-<tag>` already exists.
