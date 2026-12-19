@@ -221,11 +221,14 @@ jobs:
           done
 
       - name: Install ccache
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
           if ! command -v ccache >/dev/null 2>&1; then
-            brew install ccache
+            CCACHE_VERSION="4.14.4"
+            curl -fsSL "https://github.com/ccache/ccache/releases/download/v${CCACHE_VERSION}/ccache-${CCACHE_VERSION}-darwin.tar.gz" -o "$RUNNER_TEMP/ccache.tar.gz"
+            mkdir -p "$RUNNER_TEMP/ccache-tool"
+            tar -xzf "$RUNNER_TEMP/ccache.tar.gz" -C "$RUNNER_TEMP/ccache-tool" --strip-components=1
+            echo "$RUNNER_TEMP/ccache-tool" >> "$GITHUB_PATH"
+            export PATH="$RUNNER_TEMP/ccache-tool:$PATH"
           fi
           ccache --version
 
