@@ -172,6 +172,18 @@ jobs:
           corepack enable
           pnpm --version
 
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        run: echo "STORE_PATH=$(pnpm store path)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
+          key: pnpm-${{ runner.os }}-${{ hashFiles('upstream/pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-${{ runner.os }}-
+
       - name: Apply iOS 16.6 compatibility patches
         run: node builder/scripts/patch-ios16.mjs upstream
 
@@ -181,7 +193,50 @@ jobs:
 
       - name: Expo prebuild (iOS)
         working-directory: upstream/apps/mobile
-        run: npx expo prebuild --clean --platform ios
+        run: npx expo prebuild --clean --platform ios --no-install
+
+      - name: Cache CocoaPods downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: cocoapods-${{ runner.os }}-${{ hashFiles('upstream/apps/mobile/ios/Podfile.lock', 'upstream/pnpm-lock.yaml') }}
+          restore-keys: |
+            cocoapods-${{ runner.os }}-
+
+      - name: Install CocoaPods dependencies (with retry)
+        working-directory: upstream/apps/mobile/ios
+        run: |
+          for attempt in 1 2 3; do
+            echo "pod install attempt $attempt/3..."
+            if [ "$attempt" -eq 1 ]; then
+              pod install --repo-update --ansi && break
+            else
+              pod install --ansi && break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::pod install failed after 3 attempts"
+              exit 1
+            fi
+            sleep 15
+          done
+
+      - name: Install ccache
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          if ! command -v ccache >/dev/null 2>&1; then
+            brew install ccache
+          fi
+          ccache --version
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ hashFiles('upstream/pnpm-lock.yaml') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ hashFiles('upstream/pnpm-lock.yaml') }}-
+            ccache-${{ runner.os }}-
 
       - name: Build Unsigned Release .app
         working-directory: upstream/apps/mobile
@@ -195,6 +250,28 @@ jobs:
           SCHEME="$(xcodebuild -project "ios/${PROJECT_NAME}.xcodeproj" -list -json | jq -r '.project.schemes[0]')"
           echo "Workspace: $WORKSPACE"
           echo "Scheme: $SCHEME"
+
+          CLANG_BIN="$(xcrun --find clang)"
+          CLANGXX_BIN="$(xcrun --find clang++)"
+          mkdir -p "$RUNNER_TEMP/ccache-bin"
+          cat > "$RUNNER_TEMP/ccache-bin/clang" <<EOF
+          #!/bin/sh
+          exec ccache "$CLANG_BIN" "\$@"
+          EOF
+          cat > "$RUNNER_TEMP/ccache-bin/clang++" <<EOF
+          #!/bin/sh
+          exec ccache "$CLANGXX_BIN" "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/ccache-bin/clang" "$RUNNER_TEMP/ccache-bin/clang++"
+
+          export CCACHE_DIR="$HOME/.ccache"
+          export CCACHE_MAXSIZE="2G"
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE/upstream"
+          export CCACHE_NOHASHDIR="1"
+          export CCACHE_COMPILERCHECK="content"
+          export CCACHE_SLOPPINESS="clang_index_store,file_stat_matches,include_file_ctime,include_file_mtime,ivfsoverlay,pch_defines,modules,system_headers,time_macros"
+          ccache -z
+
           xcodebuild \
             -workspace "$WORKSPACE" \
             -scheme "$SCHEME" \
@@ -202,11 +279,17 @@ jobs:
             -sdk iphoneos \
             -destination "generic/platform=iOS" \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CC="$RUNNER_TEMP/ccache-bin/clang" \
+            CXX="$RUNNER_TEMP/ccache-bin/clang++" \
+            LD="$CLANG_BIN" \
+            LDPLUSPLUS="$CLANGXX_BIN" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
             build
+
+          ccache -s
 
       - name: Package IPA for TrollStore
         run: |
